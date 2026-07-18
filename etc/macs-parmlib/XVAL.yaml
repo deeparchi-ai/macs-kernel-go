@@ -1,0 +1,4 @@
+xval:
+  validation_mode: "strict"
+  max_checks_per_call: 5
+  allow_fallback: false

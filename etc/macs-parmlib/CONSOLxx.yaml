@@ -1,0 +1,4 @@
+console:
+  min_severity: "info"
+  max_buffered_lines: 1024
+  echo_to_stdout: true

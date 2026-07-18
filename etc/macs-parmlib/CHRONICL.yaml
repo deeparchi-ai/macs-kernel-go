@@ -1,0 +1,4 @@
+chronicle:
+  retention_days: 90
+  buffer_size: 4096
+  flush_ms: 500

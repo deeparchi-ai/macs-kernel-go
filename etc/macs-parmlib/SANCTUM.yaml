@@ -1,0 +1,4 @@
+sanctum:
+  clearance_levels: 3
+  default_level: 3
+  mfa_required: true

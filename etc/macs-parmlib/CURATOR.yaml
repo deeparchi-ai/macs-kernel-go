@@ -1,0 +1,4 @@
+curator:
+  max_context_tokens: 128000
+  hot_context_threshold: 0.9
+  eviction_policy: "lru"

@@ -1,0 +1,5 @@
+regulator:
+  budget_window_ms: 1000
+  green_threshold: 0.8
+  yellow_threshold: 0.95
+  red_threshold: 1.0

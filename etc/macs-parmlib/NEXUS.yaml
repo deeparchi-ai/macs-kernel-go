@@ -1,0 +1,4 @@
+nexus:
+  upstream_timeout_ms: 5000
+  retry_policy: "exponential"
+  max_retries: 3

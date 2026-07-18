@@ -1,0 +1,4 @@
+seal:
+  rotation_interval_hours: 24
+  key_store: "memory"
+  hash_alg: "sha256"

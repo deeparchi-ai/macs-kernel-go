@@ -1,0 +1,4 @@
+cadence:
+  initiators: 8
+  max_queue_depth: 256
+  dispatch_interval_ms: 100

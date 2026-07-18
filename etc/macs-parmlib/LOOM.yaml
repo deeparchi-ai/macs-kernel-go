@@ -1,0 +1,4 @@
+loom:
+  max_fork_depth: 4
+  enable_rollback: true
+  timeout_ms: 30000

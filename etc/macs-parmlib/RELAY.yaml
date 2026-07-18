@@ -1,0 +1,4 @@
+relay:
+  max_message_size_kb: 4096
+  tls_required: true
+  idle_timeout_ms: 300000

@@ -1,0 +1,4 @@
+warden:
+  heartbeat_timeout_ms: 30000
+  crash_threshold: 3
+  auto_restart: true

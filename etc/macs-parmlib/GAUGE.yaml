@@ -1,0 +1,4 @@
+gauge:
+  metrics_interval_ms: 15000
+  enable_histograms: true
+  export_format: "prometheus"
