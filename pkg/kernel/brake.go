@@ -1,8 +1,6 @@
 package kernel
 
 import (
-	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
@@ -11,130 +9,140 @@ import (
 type CBState int
 
 const (
-	CBClosed CBState = iota
-	CBOpen
-	CBHalfOpen
+	CBClosed   CBState = iota // normal operation
+	CBOpen                     // failing, reject all calls
+	CBHalfOpen                 // testing recovery
 )
+
+func (s CBState) String() string {
+	switch s {
+	case CBClosed:
+		return "closed"
+	case CBOpen:
+		return "open"
+	case CBHalfOpen:
+		return "half-open"
+	default:
+		return "unknown"
+	}
+}
 
 // CBOptions configures the circuit breaker.
 type CBOptions struct {
-	MaxFailures  int
-	ResetTimeout time.Duration
-	HalfOpenMax  int
+	MaxFailures  int           // trips after N consecutive failures
+	ResetTimeout time.Duration // how long to stay open before half-open
+	HalfOpenMax  int           // max calls in half-open before deciding
 }
 
-// CircuitBreaker protects subsystem calls with a closed/open/half-open lifecycle.
+// CircuitBreaker protects a subsystem call with open/close/half-open states.
+//
+// z/OS lineage: BCP SVC Handler — the system-call gate that validates every
+// request before it enters kernel space.
 type CircuitBreaker struct {
-	name        string
-	opts        CBOptions
-	mu          sync.Mutex
-	state       CBState
-	failures    int
-	successes   int
-	lastFailure time.Time
-	tripReason  string
+	mu sync.Mutex
+
+	name      string
+	opts      CBOptions
+	state     CBState
+	failures  int
+	successes int // successes in half-open state
+	lastFail  time.Time
+	tripReason string
 }
 
-// NewCircuitBreaker creates a circuit breaker with the given name and options.
+// NewCircuitBreaker creates a circuit breaker.
 func NewCircuitBreaker(name string, opts CBOptions) *CircuitBreaker {
-	if opts.MaxFailures <= 0 {
-		opts.MaxFailures = 5
+	return &CircuitBreaker{
+		name:  name,
+		opts:  opts,
+		state: CBClosed,
 	}
-	if opts.ResetTimeout <= 0 {
-		opts.ResetTimeout = 30 * time.Second
-	}
-	if opts.HalfOpenMax <= 0 {
-		opts.HalfOpenMax = 1
-	}
-	return &CircuitBreaker{name: name, opts: opts, state: CBClosed}
 }
 
-// State returns the current CBState.
+// State returns the current circuit breaker state.
 func (cb *CircuitBreaker) State() CBState {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.maybeTransition()
+
+	// Check if open → half-open transition is due
+	if cb.state == CBOpen && time.Since(cb.lastFail) >= cb.opts.ResetTimeout {
+		cb.state = CBHalfOpen
+		cb.successes = 0
+	}
 	return cb.state
 }
 
-// Execute runs fn guarded by the circuit breaker.
+// Execute runs fn if the circuit is closed or half-open.
+// Returns the error from fn, or an error if the circuit is open.
 func (cb *CircuitBreaker) Execute(fn func() error) error {
-	cb.mu.Lock()
-	cb.maybeTransition()
+	state := cb.State()
 
-	if cb.state == CBOpen {
+	switch state {
+	case CBOpen:
+		return &LockError{
+			LUName: cb.name,
+			Mode:   "circuit-breaker",
+			Reason: "circuit open: " + cb.tripReason,
+		}
+	case CBHalfOpen:
+		// Allow limited calls to test recovery
+		cb.mu.Lock()
+		if cb.successes >= cb.opts.HalfOpenMax {
+			cb.mu.Unlock()
+			return &LockError{
+				LUName: cb.name,
+				Mode:   "circuit-breaker",
+				Reason: "half-open max calls reached",
+			}
+		}
 		cb.mu.Unlock()
-		return errors.New("circuit breaker open: " + cb.tripReason)
 	}
-
-	// In half-open, allow a limited number of probes.
-	if cb.state == CBHalfOpen && cb.successes+cb.failures >= cb.opts.HalfOpenMax {
-		cb.mu.Unlock()
-		return errors.New("circuit breaker half-open: too many probes")
-	}
-	cb.mu.Unlock()
 
 	err := fn()
-
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-
 	if err != nil {
-		cb.recordFailure()
+		cb.Failure()
 	} else {
-		cb.recordSuccess()
+		cb.Success()
 	}
 	return err
 }
 
-// Success records a successful probe and transitions to closed if half-open.
+// Success records a successful call.
 func (cb *CircuitBreaker) Success() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.recordSuccess()
+
+	cb.failures = 0
+
+	if cb.state == CBHalfOpen {
+		cb.successes++
+		if cb.successes >= cb.opts.HalfOpenMax {
+			cb.state = CBClosed
+		}
+	}
 }
 
-// Failure records a failed probe and transitions to open if half-open.
+// Failure records a failed call. May trip the circuit open.
 func (cb *CircuitBreaker) Failure() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.recordFailure()
+
+	cb.failures++
+	cb.lastFail = time.Now()
+
+	if cb.state == CBHalfOpen {
+		// Half-open failure → back to open
+		cb.state = CBOpen
+		cb.tripReason = "half-open test failed"
+	} else if cb.failures >= cb.opts.MaxFailures {
+		cb.state = CBOpen
+		cb.tripReason = "max failures reached"
+	}
 }
 
-// TripReason returns the reason the breaker opened, or empty if closed.
+// TripReason returns why the breaker tripped. Empty if not tripped.
 func (cb *CircuitBreaker) TripReason() string {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	return cb.tripReason
-}
-
-func (cb *CircuitBreaker) maybeTransition() {
-	if cb.state == CBOpen && time.Since(cb.lastFailure) >= cb.opts.ResetTimeout {
-		cb.state = CBHalfOpen
-		cb.failures = 0
-		cb.successes = 0
-	}
-}
-
-func (cb *CircuitBreaker) recordSuccess() {
-	cb.state = CBClosed
-	cb.failures = 0
-	cb.successes = 0
-	cb.tripReason = ""
-}
-
-func (cb *CircuitBreaker) recordFailure() {
-	cb.failures++
-	cb.lastFailure = time.Now()
-
-	if cb.state == CBHalfOpen {
-		cb.state = CBOpen
-		cb.tripReason = fmt.Sprintf("failure in half-open (total %d)", cb.failures)
-		return
-	}
-
-	if cb.failures >= cb.opts.MaxFailures {
-		cb.state = CBOpen
-		cb.tripReason = fmt.Sprintf("%d consecutive failures exceeded max %d", cb.failures, cb.opts.MaxFailures)
-	}
 }

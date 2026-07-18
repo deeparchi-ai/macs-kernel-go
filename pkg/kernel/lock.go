@@ -1,140 +1,177 @@
 package kernel
 
 import (
-	"context"
-	"errors"
 	"sync"
 	"time"
 )
 
-// AgentLock provides per-agent-LU read/write concurrency control.
+// AgentLock provides per-agent read/write concurrency control.
+// Multiple readers can hold the lock simultaneously; a writer is exclusive.
+//
+// z/OS lineage: BCP Lock Manager — protects shared resources from concurrent
+// conflicting access across multiple address spaces.
 type AgentLock struct {
-	mu       sync.RWMutex
-	name     string
-	deadline time.Time
-}
-
-// LockManager manages a map of named RWMutexes.
-type LockManager struct {
 	mu    sync.Mutex
-	locks map[string]*AgentLock
+	locks map[string]*agentLockEntry
 }
 
-// NewLockManager creates a new LockManager.
-func NewLockManager() *LockManager {
-	return &LockManager{locks: make(map[string]*AgentLock)}
+type agentLockEntry struct {
+	readers  int
+	writer   bool
+	waiters  []chan struct{} // goroutines waiting for lock release
 }
 
-// AcquireRead acquires a read lock on the named agent LU with the given timeout.
-func (lm *LockManager) AcquireRead(name string, timeout time.Duration) error {
-	al := lm.getOrCreate(name)
+// NewAgentLock creates an agent lock manager.
+func NewAgentLock() *AgentLock {
+	return &AgentLock{
+		locks: make(map[string]*agentLockEntry),
+	}
+}
 
-	if timeout == 0 {
-		if !al.mu.TryRLock() {
-			return errors.New("timeout acquiring read lock")
+func (al *AgentLock) getOrCreate(luName string) *agentLockEntry {
+	entry, ok := al.locks[luName]
+	if !ok {
+		entry = &agentLockEntry{}
+		al.locks[luName] = entry
+	}
+	return entry
+}
+
+// AcquireRead acquires a read lock for the given agent.
+// Times out after the specified duration. Duration 0 = no timeout (block forever).
+func (al *AgentLock) AcquireRead(luName string, timeout time.Duration) error {
+	al.mu.Lock()
+	entry := al.getOrCreate(luName)
+
+	for entry.writer {
+		if timeout == 0 {
+			// Block forever
+			ch := make(chan struct{})
+			entry.waiters = append(entry.waiters, ch)
+			al.mu.Unlock()
+			<-ch
+			al.mu.Lock()
+			entry = al.getOrCreate(luName)
+		} else {
+			ch := make(chan struct{})
+			entry.waiters = append(entry.waiters, ch)
+			al.mu.Unlock()
+			select {
+			case <-ch:
+			case <-time.After(timeout):
+				return &LockError{LUName: luName, Mode: "read", Reason: "timeout"}
+			}
+			al.mu.Lock()
+			entry = al.getOrCreate(luName)
 		}
-		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	done := make(chan struct{}, 1)
-	go func() {
-		al.mu.RLock()
-		done <- struct{}{}
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return errors.New("timeout acquiring read lock")
-	}
-}
-
-// ReleaseRead releases a read lock on the named agent LU.
-func (lm *LockManager) ReleaseRead(name string) error {
-	al := lm.getOrCreate(name)
-	al.mu.RUnlock()
-	return nil
-}
-
-// AcquireWrite acquires a write lock on the named agent LU with the given timeout.
-func (lm *LockManager) AcquireWrite(name string, timeout time.Duration) error {
-	al := lm.getOrCreate(name)
-
-	if timeout == 0 {
-		if !al.mu.TryLock() {
-			return errors.New("timeout acquiring write lock")
-		}
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	done := make(chan struct{}, 1)
-	go func() {
-		al.mu.Lock()
-		done <- struct{}{}
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return errors.New("timeout acquiring write lock")
-	}
-}
-
-// ReleaseWrite releases a write lock on the named agent LU.
-func (lm *LockManager) ReleaseWrite(name string) error {
-	al := lm.getOrCreate(name)
+	entry.readers++
 	al.mu.Unlock()
 	return nil
 }
 
-// IsHeld reports whether the caller holds a lock on the named LU.
-// Note: sync.RWMutex does not expose ownership; this is best-effort via try-lock.
-func (lm *LockManager) IsHeld(name string) bool {
-	al := lm.getOrCreate(name)
-	if al.mu.TryLock() {
-		al.mu.Unlock()
-		return false
-	}
-	return true
-}
+// AcquireWrite acquires a write lock for the given agent.
+func (al *AgentLock) AcquireWrite(luName string, timeout time.Duration) error {
+	al.mu.Lock()
+	entry := al.getOrCreate(luName)
 
-// HeldLocks returns the names of all currently active locks.
-func (lm *LockManager) HeldLocks() []string {
-	lm.mu.Lock()
-	defer lm.mu.Unlock()
-
-	out := make([]string, 0, len(lm.locks))
-	for name, al := range lm.locks {
-		if lm.isHeldLocked(al) {
-			out = append(out, name)
+	for entry.writer || entry.readers > 0 {
+		if timeout == 0 {
+			ch := make(chan struct{})
+			entry.waiters = append(entry.waiters, ch)
+			al.mu.Unlock()
+			<-ch
+			al.mu.Lock()
+			entry = al.getOrCreate(luName)
+		} else {
+			ch := make(chan struct{})
+			entry.waiters = append(entry.waiters, ch)
+			al.mu.Unlock()
+			select {
+			case <-ch:
+			case <-time.After(timeout):
+				return &LockError{LUName: luName, Mode: "write", Reason: "timeout"}
+			}
+			al.mu.Lock()
+			entry = al.getOrCreate(luName)
 		}
 	}
-	return out
+
+	entry.writer = true
+	al.mu.Unlock()
+	return nil
 }
 
-func (lm *LockManager) isHeldLocked(al *AgentLock) bool {
-	if al.mu.TryLock() {
-		al.mu.Unlock()
+// ReleaseRead releases a read lock.
+func (al *AgentLock) ReleaseRead(luName string) {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	entry, ok := al.locks[luName]
+	if !ok {
+		return
+	}
+	entry.readers--
+	if entry.readers == 0 && !entry.writer {
+		al.notifyWaiters(entry)
+	}
+}
+
+// ReleaseWrite releases a write lock.
+func (al *AgentLock) ReleaseWrite(luName string) {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	entry, ok := al.locks[luName]
+	if !ok {
+		return
+	}
+	entry.writer = false
+	al.notifyWaiters(entry)
+}
+
+func (al *AgentLock) notifyWaiters(entry *agentLockEntry) {
+	for _, ch := range entry.waiters {
+		close(ch)
+	}
+	entry.waiters = nil
+}
+
+// HeldLocks returns all agent names with active locks (readers or writer).
+func (al *AgentLock) HeldLocks() []string {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	var held []string
+	for name, entry := range al.locks {
+		if entry.readers > 0 || entry.writer {
+			held = append(held, name)
+		}
+	}
+	return held
+}
+
+// IsWriteLocked returns true if the given agent has an active write lock.
+func (al *AgentLock) IsWriteLocked(luName string) bool {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	entry, ok := al.locks[luName]
+	if !ok {
 		return false
 	}
-	return true
+	return entry.writer
 }
 
-func (lm *LockManager) getOrCreate(name string) *AgentLock {
-	lm.mu.Lock()
-	defer lm.mu.Unlock()
-	al, ok := lm.locks[name]
+// IsReadLocked returns true if the given agent has active readers.
+func (al *AgentLock) IsReadLocked(luName string) bool {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+
+	entry, ok := al.locks[luName]
 	if !ok {
-		al = &AgentLock{name: name}
-		lm.locks[name] = al
+		return false
 	}
-	return al
+	return entry.readers > 0
 }

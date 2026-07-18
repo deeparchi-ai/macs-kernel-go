@@ -1,66 +1,90 @@
 package kernel
 
-import "fmt"
-
-// BudgetChecker resolves the current token budget for an agent LU.
-type BudgetChecker func(agent string) TokenBudget
-
-// SecurityChecker resolves the security level for an agent LU.
-type SecurityChecker func(agent string) int
-
-// Arbiter unifies Regulator budget and Sanctum security checks into one admission gate.
+// Arbiter is the unified admission gate. It merges Regulator's token budget
+// check with Sanctum's security clearance into a single allow/deny decision.
+//
+// z/OS lineage: BCP Dispatcher — the single point through which all work
+// units pass before being assigned a TCB.
 type Arbiter struct {
-	budget BudgetChecker
-	secure SecurityChecker
+	budgetChecker   BudgetChecker
+	securityChecker SecurityChecker
 }
 
-// NewArbiter creates an Arbiter with the given budget and security checkers.
+// NewArbiter creates an admission arbiter with the given checkers.
 func NewArbiter(bc BudgetChecker, sc SecurityChecker) *Arbiter {
-	return &Arbiter{budget: bc, secure: sc}
+	return &Arbiter{
+		budgetChecker:   bc,
+		securityChecker: sc,
+	}
 }
 
-// Admit evaluates a request and returns an AdmissionResult.
+// Admit runs the unified admission check.
+//
+// Admission matrix (from governance spec):
+//
+//	Budget | L1 | L2 | L3 | Result
+//	green  | ✓  | ✓  | ✓  | Allow
+//	yellow | ✓  | ✓  | ✓  | Allow + suggest smaller model
+//	red    | ✓  | ✓  | ✗  | Allow L1/L2 only + degrade model
+//	red    | ✗  | ✗  | ✗  | Deny
+//	black  | ✓  | —  | —  | Allow importance-1 only
+//	black  | ✗  | —  | —  | Deny
 func (a *Arbiter) Admit(req AdmissionRequest) AdmissionResult {
-	// Importance defaults to standard (2) if unset.
-	importance := req.Importance
-	if importance == 0 {
-		importance = 2
+	result := AdmissionResult{
+		Allowed:    false,
+		Importance: req.Importance,
 	}
 
-	budget := req.TokenBudget
-	if budget.Level == "" && a.budget != nil {
-		budget = a.budget(req.AgentLU)
-	}
+	budgetLevel := req.TokenBudget.Level
+	secLevel := req.SecurityLevel
 
-	security := req.SecurityLevel
-	if security == 0 && a.secure != nil {
-		security = a.secure(req.AgentLU)
-	}
-
-	switch budget.Level {
+	switch budgetLevel {
 	case "green":
-		return allow("budget green", "", importance)
+		// All security levels allowed under green budget
+		result.Allowed = true
+
 	case "yellow":
-		return allow("budget yellow", "smaller_model", importance)
+		// All security levels allowed, but suggest smaller model
+		result.Allowed = true
+		result.DegradeTo = suggestSmallerModel(req.CallType)
+
 	case "red":
-		if security == 1 || security == 2 {
-			return allow("budget red, L1/L2 allowed", "degraded_model", importance)
+		// Only L1 (highest) and L2 (high) security allowed
+		if secLevel <= 2 { // L1 or L2
+			result.Allowed = true
+			result.DegradeTo = suggestSmallerModel(req.CallType)
+		} else {
+			result.Allowed = false
+			result.Reason = "budget red: L3 agents denied"
 		}
-		return deny("budget red, security insufficient")
+
 	case "black":
-		if security == 1 && importance == 1 {
-			return allow("budget black, high importance only", "minimal_model", importance)
+		// Only importance-1 (critical) agents allowed, and only L1/L2 security
+		if req.Importance <= 1 && secLevel <= 2 {
+			result.Allowed = true
+		} else if req.Importance > 1 {
+			result.Allowed = false
+			result.Reason = "budget black: only importance-1 agents allowed"
+		} else {
+			result.Allowed = false
+			result.Reason = "budget black: security level insufficient"
 		}
-		return deny(fmt.Sprintf("budget black, importance %d not allowed", importance))
+
 	default:
-		return deny("unknown budget level")
+		result.Allowed = true // unknown level → allow by default
 	}
+
+	return result
 }
 
-func allow(reason, degrade string, importance int) AdmissionResult {
-	return AdmissionResult{Allowed: true, Reason: reason, DegradeTo: degrade, Importance: importance}
-}
-
-func deny(reason string) AdmissionResult {
-	return AdmissionResult{Allowed: false, Reason: reason}
+// suggestSmallerModel returns a model downgrade suggestion based on call type.
+func suggestSmallerModel(callType string) string {
+	switch callType {
+	case "llm_call":
+		return "smaller-model"
+	case "agent_delegate":
+		return "lighter-agent"
+	default:
+		return ""
+	}
 }
